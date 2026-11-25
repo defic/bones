@@ -104,20 +104,21 @@ impl LuaPlugin {
         }
     }
     fn load_impl(&self, lua: &mut piccolo::Lua) -> Result<(), anyhow::Error> {
-        let executor = lua.try_enter(|ctx| {
+        // Compile inside the panic backstop too (a compiler bug must not crash the tick).
+        let executor = super::catch_lua_panic(|| lua.try_enter(|ctx| {
             let env = ctx.singletons().get(ctx, super::bindings::env);
 
             let session_var = UserData::new_static(&ctx, self.systems.clone());
             session_var.set_metatable(&ctx, Some(ctx.singletons().get(ctx, session_metatable)));
-            env.set(ctx, "session", session_var)?;
+            super::bindings::env_entries(ctx, env).set(ctx, "session", session_var)?;
 
             // TODO: Provide a meaningfull name to loaded scripts.
             let closure = Closure::load_with_env(ctx, None, self.source.as_bytes(), env)?;
             let ex = Executor::start(ctx, closure.into(), ());
             Ok(ctx.registry().stash(&ctx, ex))
-        })?;
+        }))??;
 
-        lua.execute::<()>(&executor)?;
+        super::execute_budgeted::<()>(lua, &executor)?;
 
         Ok(())
     }

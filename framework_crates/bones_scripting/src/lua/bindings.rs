@@ -57,11 +57,55 @@ pub fn no_newindex(ctx: Context) -> Callback {
 }
 
 /// Generate the environment table for executing scripts under.
+/// Wrap `table` in an empty proxy whose `__index` is `table` and whose `__newindex` errors, so
+/// Lua can read it but never change it.
+///
+/// Why: the Lua VM (and every table in it) lives OUTSIDE the rollback snapshot and is shared by
+/// all clones of a session. If a script (or a replicated console line) could do `math = nil` or
+/// `math.sin = f`, that change would persist across rollback and differ for a peer that joins
+/// later with a fresh VM — a silent desync. A plain table with only `__newindex` is not enough:
+/// assignments to EXISTING keys never consult `__newindex`.
+pub fn read_only<'gc>(ctx: Context<'gc>, table: Table<'gc>, error: &'static str) -> Table<'gc> {
+    let proxy = Table::new(&ctx);
+    let metatable = Table::new(&ctx);
+    metatable.set(ctx, "__index", table).unwrap();
+    metatable
+        .set(
+            ctx,
+            "__newindex",
+            Callback::from_fn(&ctx, move |_ctx, _fuel, _stack| {
+                Err(anyhow::format_err!("{error}").into())
+            }),
+        )
+        .unwrap();
+    proxy.set_metatable(&ctx, Some(metatable));
+    proxy
+}
+
+/// The table behind a [`read_only`] proxy (the script env's entries live there); any other
+/// table is returned as is. Rust code that installs env entries (the per-run `world`
+/// userdata, a plugin's `session`) writes through this.
+pub fn env_entries<'gc>(ctx: Context<'gc>, env: Table<'gc>) -> Table<'gc> {
+    if let Some(mt) = env.metatable() {
+        if let Value::Table(entries) = mt.get(ctx, "__index") {
+            return entries;
+        }
+    }
+    env
+}
+
+/// Generate the environment table for executing scripts under: a [`read_only`] proxy over a
+/// whitelist of entries (no access to the Lua globals).
 pub fn env(ctx: Context) -> Table {
     let env = Table::new(&ctx);
 
-    env.set(ctx, "math", ctx.globals().get(ctx, "math"))
-        .unwrap();
+    // Deterministic math (libm-backed, no `random`) — see `lua/math.rs`. The env is a WHITELIST:
+    // it has no `__index` to the globals, so nothing else from the stdlib is reachable. In
+    // particular `pairs`/`next` stay unavailable on purpose: piccolo tables hash with a
+    // per-process random `ahash` seed (and by pointer for table/function keys), so iteration
+    // order differs between peers. Do not add them without a deterministic replacement.
+    let math = super::math_table(ctx);
+    env.set(ctx, "math", read_only(ctx, math, "`math` is read-only")).unwrap();
 
     let schema_fn = ctx.singletons().get(ctx, schema::schema_fn);
     env.set(ctx, "schema", schema_fn).unwrap();
@@ -84,7 +128,8 @@ pub fn env(ctx: Context) -> Table {
             .set(ctx, name, UserData::new_static(&ctx, stage))
             .unwrap();
     }
-    env.set(ctx, "CoreStage", core_stage_table).unwrap();
+    env.set(ctx, "CoreStage", read_only(ctx, core_stage_table, "`CoreStage` is read-only"))
+        .unwrap();
 
     macro_rules! add_log_fn {
         ($level:ident) => {
@@ -154,23 +199,10 @@ pub fn env(ctx: Context) -> Table {
     add_log_fn!(error);
     env.set(ctx, "print", info).unwrap();
 
-    // Prevent creating new items in the global scope, by overrideing the __newindex metamethod
-    // on the _ENV metatable.
-    let metatable = Table::new(&ctx);
-    metatable
-        .set(
-            ctx,
-            "__newindex",
-            Callback::from_fn(&ctx, |_ctx, _fuel, _stack| {
-                Err(anyhow::format_err!(
-                    "Cannot set global variables, you must use `world` \
-                        to persist any state across frames."
-                )
-                .into())
-            }),
-        )
-        .unwrap();
-    env.set_metatable(&ctx, Some(metatable));
-
-    env
+    // Scripts can neither create globals nor overwrite these entries (see `read_only`).
+    read_only(
+        ctx,
+        env,
+        "Cannot set global variables, you must use `world` to persist any state across frames.",
+    )
 }

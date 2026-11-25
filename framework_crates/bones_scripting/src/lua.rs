@@ -23,11 +23,11 @@ pub struct ScriptExecutor;
 use piccolo::{
     compiler::{LineNumber, ParseError},
     registry::{Fetchable, Stashable},
-    Closure, Context, Executor, FromValue, Lua, PrototypeError, StashedClosure, Table, UserData,
-    Value,
+    Closure, Context, Executor, FromMultiValue, FromValue, Fuel, Lua, PrototypeError,
+    StashedClosure, StashedExecutor, Table, UserData, Value,
 };
 use send_wrapper::SendWrapper;
-use std::{any::Any, rc::Rc, sync::Arc};
+use std::{any::Any, cell::Cell, rc::Rc, sync::Arc};
 
 #[macro_use]
 pub mod freeze;
@@ -38,6 +38,9 @@ pub use asset::*;
 
 mod ext;
 pub use ext::*;
+
+mod math;
+pub use math::math_table;
 
 pub mod bindings;
 
@@ -116,7 +119,7 @@ impl SessionPlugin for LuaPluginLoaderSessionPlugin {
                                             let ex = Executor::start(ctx, closure.into(), ());
                                             ctx.registry().stash(&ctx, ex)
                                         });
-                                        if let Err(e) = lua.execute::<()>(&executor) {
+                                        if let Err(e) = execute_budgeted::<()>(lua, &executor) {
                                             tracing::error!("Error running lua plugin system: {e}");
                                         }
 
@@ -131,7 +134,7 @@ impl SessionPlugin for LuaPluginLoaderSessionPlugin {
                                             let ex = Executor::start(ctx, closure.into(), ());
                                             ctx.registry().stash(&ctx, ex)
                                         });
-                                        if let Err(e) = lua.execute::<()>(&executor) {
+                                        if let Err(e) = execute_budgeted::<()>(lua, &executor) {
                                             tracing::error!("Error running lua plugin system: {e}");
                                         }
                                     }
@@ -187,7 +190,8 @@ impl WorldRef {
         ] {
             let data = UserData::new_static(&ctx, self.clone());
             data.set_metatable(&ctx, Some(ctx.singletons().get(ctx, metatable)));
-            env.set(ctx, name, data).unwrap();
+            // The env is a read-only proxy to Lua; Rust writes its entries table directly.
+            bindings::env_entries(ctx, env).set(ctx, name, data).unwrap();
         }
     }
 }
@@ -231,15 +235,28 @@ struct EngineState {
 /// so that we can easily initialize lua tables and callbacks throughout our lua bindings.
 pub struct LuaSingletons {
     singletons: Rc<AtomicCell<HashMap<usize, Box<dyn Any>>>>,
+    /// Fuel budget for ONE script execution, see [`run_budgeted`].
+    fuel_budget: Cell<u32>,
 }
 impl Default for LuaSingletons {
     fn default() -> Self {
         Self {
             singletons: Rc::new(AtomicCell::new(HashMap::default())),
+            fuel_budget: Cell::new(DEFAULT_FUEL_BUDGET),
         }
     }
 }
 impl LuaSingletons {
+    /// The fuel budget for one script execution (see [`run_budgeted`]).
+    pub fn fuel_budget(&self) -> u32 {
+        self.fuel_budget.get()
+    }
+
+    /// Set the fuel budget for one script execution (see [`run_budgeted`]).
+    pub fn set_fuel_budget(&self, fuel: u32) {
+        self.fuel_budget.set(fuel.max(1));
+    }
+
     /// Fetch a lua singleton, initializing it if it has not yet been created.
     ///
     /// The singleton is defined by a function pointer that returns a stashable value.
@@ -283,6 +300,11 @@ impl Default for EngineState {
                 "luasingletons",
                 UserData::new_static(&ctx, LuaSingletons::default()),
             )?;
+            // Defence in depth: script envs never index the globals (see `bindings::env`), but
+            // the stock `math` global (entropy-seeded `random`, platform-libm transcendentals)
+            // must not be reachable even if that changes. `io`/`os` are never loaded
+            // (`Lua::core`), `load`/`dofile`/`require` do not exist in piccolo.
+            ctx.globals().set(ctx, "math", math_table(ctx))?;
             Ok(())
         })
         .unwrap();
@@ -334,6 +356,22 @@ impl Default for LuaEngine {
 }
 
 impl LuaEngine {
+    /// Set the fuel (≈ VM instruction) budget for ONE script execution — a system closure run,
+    /// a plugin's top-level load, or a console chunk. A script that exceeds it stops with a Lua
+    /// error (see [`run_budgeted`]). Every peer of a session must use the same budget, or a
+    /// script near the limit errors on some peers and not others. Default:
+    /// [`DEFAULT_FUEL_BUDGET`].
+    pub fn set_fuel_budget(&self, fuel: u32) {
+        self.exec(|lua| lua.enter(|ctx| ctx.singletons().set_fuel_budget(fuel)));
+    }
+
+    /// The current per-execution fuel budget (see [`LuaEngine::set_fuel_budget`]).
+    pub fn fuel_budget(&self) -> u32 {
+        let mut fuel = 0;
+        self.exec(|lua| fuel = lua.enter(|ctx| ctx.singletons().fuel_budget()));
+        fuel
+    }
+
     /// The engine's dedicated executor — external stage runners (games embedding the lua
     /// machinery without `bones_lib::Session`) need it to call [`LuaPlugin::load`].
     pub fn executor(&self) -> &ScriptExecutor {
@@ -421,10 +459,88 @@ impl LuaEngine {
                     Ok(ex)
                 });
 
-                if let Err(e) = executor.and_then(|ex| lua.execute::<()>(&ex)) {
+                let result = match executor {
+                    Ok(ex) => execute_budgeted::<()>(lua, &ex),
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = result {
                     tracing::error!("{e}");
                 }
             });
         });
     }
+}
+
+/// Default fuel budget for one script execution (see [`run_budgeted`]). One unit of fuel is
+/// roughly one VM instruction (a Rust callback costs a few); a million is far beyond any per-tick
+/// script (wargame's run in the low thousands) and stops a runaway loop after a few ms.
+pub const DEFAULT_FUEL_BUDGET: u32 = 1_000_000;
+
+/// Fuel granted per `Executor::step`. Garbage is collected between steps. A CONSTANT, so where a
+/// budget error lands never depends on anything but the script and the budget.
+const FUEL_PER_STEP: i32 = 4096;
+
+/// Run `executor` to completion, but stop with an error once it has burned the engine's fuel
+/// budget ([`LuaEngine::set_fuel_budget`], default [`DEFAULT_FUEL_BUDGET`]). This is what keeps a
+/// `while true do end` from hanging the tick.
+///
+/// Deterministic by construction: fuel is charged per VM instruction / callback / concatenated
+/// byte, never by time, and the step size is a constant — so every peer that runs the same
+/// script on the same state errors at the same instruction, leaving identical partial effects.
+///
+/// A Rust panic inside the VM (a piccolo bug) is caught and returned as an error too, see
+/// [`catch_lua_panic`].
+pub fn run_budgeted(lua: &mut Lua, executor: &StashedExecutor) -> Result<(), anyhow::Error> {
+    catch_lua_panic(|| {
+        let budget = i64::from(lua.enter(|ctx| ctx.singletons().fuel_budget()));
+        let mut used: i64 = 0;
+        loop {
+            let mut fuel = Fuel::with(FUEL_PER_STEP);
+            let finished = lua.enter(|ctx| ctx.fetch(executor).step(ctx, &mut fuel));
+            if finished {
+                return Ok(());
+            }
+            let burned = i64::from(FUEL_PER_STEP - fuel.remaining());
+            if burned <= 0 {
+                // Not finished, yet made no progress (e.g. the main thread yielded): bail
+                // instead of spinning.
+                anyhow::bail!("lua script stalled (yielded outside a coroutine?)");
+            }
+            used += burned;
+            if used >= budget {
+                anyhow::bail!("lua script exceeded its instruction budget ({budget} fuel)");
+            }
+        }
+    })?
+}
+
+/// [`run_budgeted`], then take the executor's return values (the budgeted counterpart of
+/// `Lua::execute`).
+pub fn execute_budgeted<R: for<'gc> FromMultiValue<'gc>>(
+    lua: &mut Lua,
+    executor: &StashedExecutor,
+) -> Result<R, anyhow::Error> {
+    run_budgeted(lua, executor)?;
+    catch_lua_panic(|| lua.try_enter(|ctx| ctx.fetch(executor).take_result::<R>(ctx)?))?
+        .map_err(Into::into)
+}
+
+/// Last line of defence: run `f` and turn a Rust panic into an error, so a piccolo bug in a
+/// script path becomes a Lua error instead of taking down the server tick.
+///
+/// NATIVE ONLY in effect: wasm builds use `panic = "abort"` (wargame's emscripten build passes
+/// `profile.dev.panic="abort"` with `-Zbuild-std=std,panic_abort`; there is no unwinding), so
+/// there a panic still aborts the client. The real fix is that script paths return errors
+/// instead of panicking — this only keeps the server alive. A peer that recovers from a panic
+/// while another aborts has diverged anyway; the error is logged loudly for that reason.
+pub fn catch_lua_panic<R>(f: impl FnOnce() -> R) -> Result<R, anyhow::Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic payload>".to_string());
+        tracing::error!("PANIC inside the lua VM (caught): {msg}");
+        anyhow::format_err!("internal error: lua VM panicked: {msg}")
+    })
 }

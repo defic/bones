@@ -57,7 +57,7 @@ impl Clone for UntypedComponentStore {
 impl Drop for UntypedComponentStore {
     fn drop(&mut self) {
         if let Some(drop_fn) = &self.schema.drop_fn {
-            for i in 0..self.storage.capacity() {
+            for i in 0..self.max_id {
                 if self.bitset.bit_test(i) {
                     // SAFE: constructing an UntypedComponent store is unsafe, and the user affirms
                     // that drop_fn will not do anything unsound.

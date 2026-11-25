@@ -1,0 +1,44 @@
+# VENDORED piccolo 0.3.3 (crates.io, upstream git 9d4906be78959db2194f1fdc29e0b4eccde81134),
+# patched for the bones fork's deterministic, panic-free Lua (see PATCHES.md in this directory
+# for every change). bones_scripting depends on it by path so the patch reaches every game that
+# depends on bones_scripting (a `[patch]` in the bones workspace would not).
+
+[package]
+edition = "2021"
+name = "piccolo"
+version = "0.3.3"
+authors = ["kyren <catherine@kyju.org>"]
+description = "Stackless Lua VM implemented in pure Rust"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/kyren/piccolo"
+
+[dependencies.ahash]
+version = "0.8"
+
+[dependencies.allocator-api2]
+version = "0.2"
+
+[dependencies.anyhow]
+version = "1.0"
+
+[dependencies.gc-arena]
+version = "0.5.3"
+features = [
+    "allocator-api2",
+    "hashbrown",
+]
+
+[dependencies.hashbrown]
+version = "0.14"
+features = ["raw"]
+
+[dependencies.libm]
+version = "0.2.8"
+
+[dependencies.rand]
+version = "0.8"
+features = ["small_rng"]
+
+[dependencies.thiserror]
+version = "1.0"

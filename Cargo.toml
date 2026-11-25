@@ -2,6 +2,8 @@
 resolver        = "2"
 members         = ["framework_crates/*", "other_crates/*", "demos/*"]
 default-members = ["framework_crates/*"]
+# Vendored third-party crates are path dependencies, not workspace members.
+exclude         = ["vendor/*"]
 
 [workspace.package]
 edition       = "2021"

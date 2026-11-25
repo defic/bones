@@ -1602,6 +1602,7 @@ dependencies = [
  "futures-lite 2.5.0",
  "gc-arena",
  "gc-arena-derive",
+ "libm",
  "parking_lot",
  "piccolo",
  "send_wrapper",
@@ -5749,14 +5750,13 @@ dependencies = [
 [[package]]
 name = "piccolo"
 version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "003bf52de285e1ff1adcbc6572588db3849988ea660a2d55af3a2ffbc81f597f"
 dependencies = [
  "ahash",
  "allocator-api2",
  "anyhow",
  "gc-arena",
  "hashbrown 0.14.5",
+ "libm",
  "rand",
  "thiserror 1.0.63",
 ]

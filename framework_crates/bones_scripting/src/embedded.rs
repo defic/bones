@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use bones_ecs::prelude::*;
 
 use crate::lua::{
-    bindings, CtxExt, Freeze, Frozen, LuaEngine, LuaPlugin, LuaPluginSystemsState, WorldRef,
+    bindings, catch_lua_panic, execute_budgeted, run_budgeted, CtxExt, Freeze, Frozen, LuaEngine,
+    LuaPlugin, LuaPluginSystemsState, WorldRef,
 };
 
 /// The loaded Lua plugins for a session, in registration order. Shared `Arc` so rollback clones
@@ -217,7 +218,7 @@ pub fn install_lua_runners(builder: &mut SystemStagesBuilder) {
                                         );
                                         ctx.registry().stash(&ctx, ex)
                                     });
-                                    if let Err(e) = lua.execute::<()>(&executor) {
+                                    if let Err(e) = execute_budgeted::<()>(lua, &executor) {
                                         eprintln!("lua startup system error: {e}");
                                         tracing::error!("Error running lua startup system: {e}");
                                     }
@@ -236,7 +237,7 @@ pub fn install_lua_runners(builder: &mut SystemStagesBuilder) {
                                         );
                                         ctx.registry().stash(&ctx, ex)
                                     });
-                                    if let Err(e) = lua.execute::<()>(&executor) {
+                                    if let Err(e) = execute_budgeted::<()>(lua, &executor) {
                                         eprintln!("lua system error: {e}");
                                         tracing::error!("Error running lua system: {e}");
                                     }
@@ -351,7 +352,7 @@ pub fn eval_chunk(world: &World, src: &str) -> String {
             // statement as fallback.
             let with_return = format!("{prelude}\nreturn {src}");
             let plain = format!("{prelude}\n{src}");
-            let executor = lua.try_enter(|ctx| {
+            let executor = catch_lua_panic(|| lua.try_enter(|ctx| {
                 let env = ctx.singletons().get(ctx, bindings::env);
                 let closure = crate::lua::piccolo::Closure::load_with_env(
                     ctx,
@@ -364,20 +365,24 @@ pub fn eval_chunk(world: &World, src: &str) -> String {
                 })?;
                 let ex = crate::lua::piccolo::Executor::start(ctx, closure.into(), ());
                 Ok(ctx.registry().stash(&ctx, ex))
-            });
-            let line = executor.and_then(|ex| {
-                lua.finish(&ex);
-                lua.try_enter(|ctx| {
-                    let ex = ctx.registry().fetch(&ex);
-                    let vals = ex.take_result::<crate::lua::piccolo::Variadic<
-                        Vec<crate::lua::piccolo::Value>,
-                    >>(ctx)??;
-                    Ok(if vals.is_empty() {
-                        "ok".to_string()
-                    } else {
-                        vals.iter().map(fmt_lua_value).collect::<Vec<_>>().join(", ")
+            }));
+            let line = executor.and_then(|ex| ex.map_err(Into::into)).and_then(|ex| {
+                // Fuel-budgeted (a `while true do end` line errors instead of hanging the tick).
+                run_budgeted(lua, &ex)?;
+                catch_lua_panic(|| {
+                    lua.try_enter(|ctx| {
+                        let ex = ctx.registry().fetch(&ex);
+                        let vals = ex.take_result::<crate::lua::piccolo::Variadic<
+                            Vec<crate::lua::piccolo::Value>,
+                        >>(ctx)??;
+                        Ok(if vals.is_empty() {
+                            "ok".to_string()
+                        } else {
+                            vals.iter().map(fmt_lua_value).collect::<Vec<_>>().join(", ")
+                        })
                     })
-                })
+                })?
+                .map_err(anyhow::Error::from)
             });
             result = match line {
                 Ok(s) => s,
@@ -424,7 +429,9 @@ pub fn install_eval_runner(builder: &mut SystemStagesBuilder) {
 }
 
 /// Register the CONFIRMED-phase Lua runner: appended after the host's resolve system(s), it
-/// executes every plugin's `add_resolve_system` closures once per authoritative batch, in
+/// executes every plugin's `add_resolve_system` closures each time the host runs its resolve
+/// stage (every authoritative batch, and — under pothos2 — every predicted tick too, since
+/// prediction calls `resolve(&[])`; hosts may skip this runner for empty batches), in
 /// plugin order — post-application, so hooks see the batch's effects (joins applied, kills
 /// logged) atomically. Effects are confirmed-tick-late and never mispredicted.
 ///
@@ -485,7 +492,7 @@ pub fn install_resolve_lua_runner(builder: &mut SystemStagesBuilder) {
                                     crate::lua::piccolo::Executor::start(ctx, closure.into(), ());
                                 ctx.registry().stash(&ctx, ex)
                             });
-                            if let Err(e) = lua.execute::<()>(&executor) {
+                            if let Err(e) = execute_budgeted::<()>(lua, &executor) {
                                 eprintln!("lua resolve system error: {e}");
                                 tracing::error!("Error running lua resolve system: {e}");
                             }

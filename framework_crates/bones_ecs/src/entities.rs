@@ -532,7 +532,7 @@ impl<'a, I: Iterator> Iterator for EntitiesIterWith<'a, I> {
     type Item = (Entity, I::Item);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.bitset.bit_test(self.current_id) && self.current_id < self.next_id {
+        while self.current_id < self.next_id && !self.bitset.bit_test(self.current_id) {
             self.current_id += 1;
         }
 
@@ -851,8 +851,8 @@ pub struct EntityIterator<'a> {
 impl<'a> Iterator for EntityIterator<'a> {
     type Item = Entity;
     fn next(&mut self) -> Option<Self::Item> {
-        while !(self.bitset.bit_test(self.current_id) && self.entities.bit_test(self.current_id))
-            && self.current_id < self.next_id
+        while self.current_id < self.next_id
+            && !(self.bitset.bit_test(self.current_id) && self.entities.bit_test(self.current_id))
         {
             self.current_id += 1;
         }
@@ -1175,5 +1175,40 @@ mod tests {
 
             entities.kill(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_edge_tests {
+    use crate::prelude::*;
+
+    /// Iterating once every entity slot is used must not test bits past the bitset.
+    #[test]
+    fn iterators_at_full_capacity_do_not_panic() {
+        let mut entities = Entities::default();
+        let all: Vec<Entity> = (0..Entities::capacity()).map(|_| entities.create()).collect();
+        assert_eq!(entities.iter_with_bitset(entities.bitset()).count(), all.len());
+        let mut store = ComponentStore::<u32>::default();
+        for e in &all {
+            store.insert(*e, 1);
+        }
+        let store = Ref::new(&store);
+        assert_eq!(entities.iter_with(&store).count(), all.len());
+    }
+
+    /// A component on a high entity index grows storage past the bitset size; dropping
+    /// the store (every discarded rollback clone) must not read bits past it.
+    #[test]
+    fn dropping_store_with_high_index_component_does_not_panic() {
+        let mut entities = Entities::default();
+        let mut last = entities.create();
+        for _ in 1..Entities::capacity() {
+            last = entities.create();
+        }
+        let mut store = ComponentStore::<String>::default();
+        store.insert(last, "x".into());
+        let clone = store.clone();
+        drop(store);
+        drop(clone);
     }
 }
