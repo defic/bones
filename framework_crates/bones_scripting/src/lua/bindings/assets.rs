@@ -21,18 +21,23 @@ pub fn metatable(ctx: Context) -> Table {
         Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
             let (world, ecsref): (&WorldRef, &EcsRef) = stack.consume(ctx)?;
 
-            let b = ecsref.borrow();
-            let handle = b.schema_ref()?.try_cast::<UntypedHandle>()?;
+            let b = ecsref.try_borrow()?;
+            let handle = *b.schema_ref()?.try_cast::<UntypedHandle>()?;
+            drop(b);
 
-            let assetref = world
-                .with(|world| EcsRef {
-                    data: EcsRefData::Asset(AssetRef {
-                        server: (*world.resources.get::<AssetServer>().unwrap()).clone(),
-                        handle: *handle,
-                    }),
-                    path: default(),
-                })
-                .into_value(ctx);
+            // Games without an asset server (embedded scripts) get a Lua error, not a panic.
+            let server = with_world(world, |world| {
+                Ok((*world
+                    .resources
+                    .get::<AssetServer>()
+                    .ok_or_else(|| anyhow::format_err!("no AssetServer in this world"))?)
+                .clone())
+            })?;
+            let assetref = EcsRef {
+                data: EcsRefData::Asset(AssetRef { server, handle }),
+                path: default(),
+            }
+            .into_value(ctx);
             stack.push_front(assetref);
 
             Ok(CallbackReturn::Return)
@@ -50,19 +55,22 @@ pub fn metatable(ctx: Context) -> Table {
                     #[allow(clippy::single_match)]
                     match key.as_bytes() {
                         b"root" => {
-                            world.with(|world| {
-                                let asset_server = world.resources.get::<AssetServer>().unwrap();
-                                let root = asset_server.core().root;
-                                let assetref = EcsRef {
-                                    data: EcsRefData::Asset(AssetRef {
-                                        server: (*asset_server).clone(),
-                                        handle: root,
-                                    }),
-                                    path: default(),
-                                }
-                                .into_value(ctx);
-                                stack.push_front(assetref);
-                            });
+                            let server = with_world(world, |world| {
+                                Ok((*world.resources.get::<AssetServer>().ok_or_else(|| {
+                                    anyhow::format_err!("no AssetServer in this world")
+                                })?)
+                                .clone())
+                            })?;
+                            let root = server.core().root;
+                            let assetref = EcsRef {
+                                data: EcsRefData::Asset(AssetRef {
+                                    server,
+                                    handle: root,
+                                }),
+                                path: default(),
+                            }
+                            .into_value(ctx);
+                            stack.push_front(assetref);
                         }
                         b"get" => {
                             stack.push_front(ctx.registry().fetch(&get_callback).into());

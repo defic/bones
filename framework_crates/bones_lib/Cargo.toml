@@ -15,7 +15,10 @@ default = []
 glam    = ["bones_ecs/glam"]
 
 [dependencies]
-bones_ecs = { version = "0.4.0", path = "../bones_ecs" }
+# No default features: the default carries `keysize16`, and the `keysize*` features are mutually
+# exclusive under feature unification — a game picking `keysize12` would silently get 16 (or
+# nothing). With no keysize enabled bones_ecs falls back to 16 itself.
+bones_ecs = { version = "0.4.0", path = "../bones_ecs", default-features = false, features = ["derive"] }
 instant   = "0.1.12"
 tracing   = { workspace = true }
 ustr      = { workspace = true }

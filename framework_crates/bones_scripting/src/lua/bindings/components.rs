@@ -24,12 +24,11 @@ pub fn metatable(ctx: Context) -> Table {
             let (world, entity_ecsref, schema): (&WorldRef, &EcsRef, UserData) =
                 stack.consume(ctx)?;
 
-            let b = entity_ecsref.borrow();
-            let entity = *b.schema_ref()?.try_cast::<Entity>()?;
+            let entity = entity_arg(entity_ecsref)?;
 
             let schema = *schema.downcast_static::<&Schema>()?;
 
-            let store = world.with(|world| {
+            let store = with_world(world, |world| {
                 let store = world.components.get_cell_by_schema(schema);
                 Ok::<_, anyhow::Error>(store)
             })?;
@@ -40,7 +39,7 @@ pub fn metatable(ctx: Context) -> Table {
             };
 
             // Return nil if the component is not present
-            if ecsref.borrow().schema_ref().is_err() {
+            if ecsref.try_borrow()?.schema_ref().is_err() {
                 stack.replace(ctx, Value::Nil);
                 return Ok(CallbackReturn::Return);
             }
@@ -57,19 +56,25 @@ pub fn metatable(ctx: Context) -> Table {
             let (world, entity_ecsref, value_ecsref): (&WorldRef, &EcsRef, &EcsRef) =
                 stack.consume(ctx)?;
 
-            let b = entity_ecsref.borrow();
-            let entity = *b.schema_ref()?.try_cast::<Entity>()?;
+            let entity = entity_arg(entity_ecsref)?;
 
             let value = {
-                let b = value_ecsref.borrow();
+                let b = value_ecsref.try_borrow()?;
                 let value = b.schema_ref()?;
-                value.clone_into_box()
+                value.try_clone_into_box().ok_or_else(|| {
+                    anyhow::format_err!(
+                        "components:insert: `{}` is not cloneable",
+                        value.schema().full_name
+                    )
+                })?
             };
 
-            world.with(|world| {
+            with_world(world, |world| {
                 let store = world.components.get_by_schema(value.schema());
-                let mut store = store.borrow_mut();
-                store.insert_box(entity, value);
+                let mut store = store
+                    .try_borrow_mut()
+                    .ok_or_else(|| anyhow::format_err!("component store is already borrowed"))?;
+                store.try_insert_box(entity, value)?;
                 Ok::<_, anyhow::Error>(())
             })?;
 
@@ -82,14 +87,15 @@ pub fn metatable(ctx: Context) -> Table {
             let (world, entity_ecsref, schema): (&WorldRef, &EcsRef, UserData) =
                 stack.consume(ctx)?;
 
-            let b = entity_ecsref.borrow();
-            let entity = *b.schema_ref()?.try_cast::<Entity>()?;
+            let entity = entity_arg(entity_ecsref)?;
 
             let schema = *schema.downcast_static::<&Schema>()?;
 
-            world.with(|world| {
+            with_world(world, |world| {
                 let store = world.components.get_by_schema(schema);
-                let mut store = store.borrow_mut();
+                let mut store = store
+                    .try_borrow_mut()
+                    .ok_or_else(|| anyhow::format_err!("component store is already borrowed"))?;
                 store.remove_box(entity);
                 Ok::<_, anyhow::Error>(())
             })?;

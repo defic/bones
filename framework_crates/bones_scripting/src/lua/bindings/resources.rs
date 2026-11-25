@@ -26,15 +26,13 @@ pub fn metatable(ctx: Context) -> Table {
 
             let schema = schema.downcast_static::<&Schema>()?;
 
-            world.with(|world| {
-                let cell = world.resources.untyped().get_cell(schema);
-                let ecsref = EcsRef {
-                    data: EcsRefData::Resource(cell),
-                    path: default(),
-                }
-                .into_value(ctx);
-                stack.push_front(ecsref);
-            });
+            let cell = with_world(world, |world| Ok(world.resources.untyped().get_cell(schema)))?;
+            let ecsref = EcsRef {
+                data: EcsRefData::Resource(cell),
+                path: default(),
+            }
+            .into_value(ctx);
+            stack.push_front(ecsref);
 
             Ok(CallbackReturn::Return)
         }),

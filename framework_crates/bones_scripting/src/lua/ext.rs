@@ -43,7 +43,7 @@ impl MetatableFn for EcsRef {
     /// Get the function that may be used to retrieve the metatable to use for this [`EcsRef`].
     fn metatable_fn(&self) -> fn(piccolo::Context) -> piccolo::Table {
         (|| {
-            let b = self.borrow();
+            let b = self.try_borrow().ok()?;
             Some(b.schema_ref().ok()?.metatable_fn())
         })()
         .unwrap_or(bindings::ecsref::metatable)

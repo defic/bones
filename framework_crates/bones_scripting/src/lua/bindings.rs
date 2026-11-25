@@ -26,6 +26,30 @@ pub fn register_lua_typedata() {
         .unwrap();
 }
 
+/// Read an [`Entity`] argument from a Lua ref, rejecting forged/invalid ones (e.g.
+/// `s("Entity"):create()` is `Entity::INVALID`, and an entity's index field is writable) whose
+/// index lies outside the keyspace — any per-entity storage lookup with it would index out of
+/// bounds and panic.
+pub(crate) fn entity_arg(r: &EcsRef) -> Result<Entity, anyhow::Error> {
+    let b = r.try_borrow()?;
+    let e = *b.schema_ref()?.try_cast::<Entity>()?;
+    if e.index() as usize >= Entities::capacity() {
+        anyhow::bail!("invalid entity {e:?}");
+    }
+    Ok(e)
+}
+
+/// [`WorldRef::try_with`] with the access error turned into a Lua-facing error (a world ref
+/// used outside the runner's scope, or while the world is borrowed).
+pub(crate) fn with_world<R>(
+    world: &WorldRef,
+    f: impl FnOnce(&World) -> Result<R, anyhow::Error>,
+) -> Result<R, anyhow::Error> {
+    world
+        .try_with(|w| f(w))
+        .map_err(|e| anyhow::format_err!("world not accessible here: {e:?}"))?
+}
+
 pub fn no_newindex(ctx: Context) -> Callback {
     Callback::from_fn(&ctx, |_ctx, _fuel, _stack| {
         Err(anyhow::format_err!("Creating fields not allowed on this type").into())

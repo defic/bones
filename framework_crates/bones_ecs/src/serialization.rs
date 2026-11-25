@@ -341,6 +341,14 @@ impl<'a, 'de> Visitor<'de> for StoreSeed<'a> {
         let cell = self.world.components.get_by_schema(self.schema);
         let mut store = cell.borrow_mut();
         while let Some((index, value)) = seq.next_element_seed(PairSeed(self.schema))? {
+            // A snapshot from a build with a larger keyspace (`keysize*` mismatch) or a corrupt
+            // one must fail the decode, not index past the store's bitset.
+            if index as usize >= Entities::capacity() {
+                return Err(A::Error::custom(format_args!(
+                    "component entity index {index} exceeds this build's entity capacity ({})",
+                    Entities::capacity()
+                )));
+            }
             store.insert_box(Entity::new(index, 0), value);
         }
         Ok(())

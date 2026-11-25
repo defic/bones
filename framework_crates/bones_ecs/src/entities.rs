@@ -144,6 +144,18 @@ impl serde::Serialize for Entities {
 impl<'de> serde::Deserialize<'de> for Entities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let data = EntitiesData::deserialize(deserializer)?;
+        // A snapshot from a build with a larger keyspace (`keysize*` mismatch) or a corrupt one
+        // must fail the decode, not index past the bitset / generation buffers.
+        let cap = BITSET_SIZE;
+        let too_big = |i: usize| i > cap;
+        if too_big(data.next_id)
+            || data.alive.iter().any(|&i| i as usize >= cap)
+            || data.generations.iter().any(|&(i, _)| i as usize >= cap)
+        {
+            return Err(serde::de::Error::custom(format_args!(
+                "entity snapshot exceeds this build's entity capacity ({cap})"
+            )));
+        }
         let mut entities = Entities::default();
         entities.next_id = data.next_id;
         entities.has_deleted = data.has_deleted;
@@ -703,19 +715,31 @@ impl Entities {
     /// Creates a new `Entity` and returns it.
     ///
     /// This function will not reuse the index of an entity that is still in the killed entities.
+    ///
+    /// # Panics
+    /// Panics when the keyspace (`2^BITSET_EXP` concurrent entities, see the `keysize*`
+    /// features) is exhausted. Script-reachable paths use [`try_create`][Self::try_create].
     pub fn create(&mut self) -> Entity {
+        self.try_create()
+            .expect("Exceeded maximum amount of concurrent entities.")
+    }
+
+    /// Creates a new `Entity`, or `None` when the keyspace (`2^BITSET_EXP` concurrent entities)
+    /// is exhausted — the non-panicking form of [`create`][Self::create]. A refused create leaves
+    /// `self` unchanged.
+    pub fn try_create(&mut self) -> Option<Entity> {
         if !self.has_deleted {
             let i = self.next_id;
             if i >= BITSET_SIZE {
-                panic!("Exceeded maximum amount of concurrent entities.");
+                return None;
             }
             self.next_id += 1;
             self.alive.bit_set(i);
-            Entity::new(i as u32, self.generation[i])
+            Some(Entity::new(i as u32, self.generation[i]))
         } else {
             // Skip over sections where all bits are enabled
             let mut section = 0;
-            while self.alive[section].bit_all() {
+            while section < self.alive.len() && self.alive[section].bit_all() {
                 section += 1;
             }
 
@@ -728,7 +752,12 @@ impl Entities {
                 i += 1;
             }
             if i >= BITSET_SIZE {
-                panic!("Exceeded maximum amount of concurrent entities.");
+                return None;
+            }
+            let entity = Entity::new(i as u32, self.generation[i]);
+            // Never hand out the invalid entity.
+            if unlikely(entity == Entity::INVALID) {
+                return None;
             }
 
             // Create the entity
@@ -737,15 +766,15 @@ impl Entities {
                 self.next_id = i + 1;
                 self.has_deleted = false;
             }
-            let entity = Entity::new(i as u32, self.generation[i]);
-
-            // Make sure we never return the invalid entity.
-            if unlikely(entity == Entity::INVALID) {
-                panic!("Ran out of entity IDs");
-            }
-
-            entity
+            Some(entity)
         }
+    }
+
+    /// The number of entity slots in the keyspace (`2^BITSET_EXP`, set by the `keysize*`
+    /// features): every live [`Entity`] index is below this. Script bindings check forged or
+    /// stale entities against it before indexing any per-entity storage.
+    pub const fn capacity() -> usize {
+        BITSET_SIZE
     }
 
     /// Checks if the `Entity` is still alive.
@@ -855,6 +884,24 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, HasSchema, Default)]
     #[repr(C)]
     struct B(u32);
+
+    /// `try_create` refuses (instead of panicking) once the keyspace is full — on both the
+    /// fresh-index path and the reuse-after-kill path — and recovers after a kill + maintain.
+    #[test]
+    fn entities__try_create_at_capacity() {
+        let mut entities = Entities::default();
+        let all: Vec<Entity> = (0..Entities::capacity())
+            .map(|_| entities.try_create().expect("within capacity"))
+            .collect();
+        assert_eq!(entities.try_create(), None, "fresh path: full");
+        entities.kill(all[3]);
+        // Killed but not yet cleared: the slot is still reserved.
+        assert_eq!(entities.try_create(), None, "reuse path: killed slot still reserved");
+        entities.clear_killed();
+        let e = entities.try_create().expect("slot reclaimed");
+        assert_eq!(e.index(), 3);
+        assert_eq!(entities.try_create(), None, "full again");
+    }
 
     #[test]
     fn entities__create_kill() {

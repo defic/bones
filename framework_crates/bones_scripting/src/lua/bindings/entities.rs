@@ -28,10 +28,17 @@ pub fn entities_metatable(ctx: Context) -> Table {
         Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
             let this: &EcsRef = stack.consume(ctx)?;
 
-            let mut b = this.borrow_mut();
-            let entities = b.schema_ref_mut()?.cast_into_mut::<Entities>();
+            let mut b = this.try_borrow_mut()?;
+            let entities = b.schema_ref_mut()?.try_cast_into_mut::<Entities>()?;
 
-            let entity = entities.create();
+            // The keyspace is finite (`keysize*`): a runaway spawner is a Lua error, not a panic.
+            let Some(entity) = entities.try_create() else {
+                return Err(anyhow::format_err!(
+                    "entities:create(): entity capacity ({}) exhausted",
+                    Entities::capacity()
+                )
+                .into());
+            };
             let newecsref = EcsRef {
                 data: EcsRefData::Free(Rc::new(AtomicCell::new(SchemaBox::new(entity)))),
                 path: default(),
@@ -46,12 +53,11 @@ pub fn entities_metatable(ctx: Context) -> Table {
         &ctx,
         Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
             let (this, entity_ecsref): (&EcsRef, &EcsRef) = stack.consume(ctx)?;
-            let mut b = this.borrow_mut();
-            let entities = b.schema_ref_mut()?.cast_into_mut::<Entities>();
-
-            let b = entity_ecsref.borrow();
-            let entity = b.schema_ref()?.cast::<Entity>();
-            entities.kill(*entity);
+            // Read the argument first: it may live in the same cell as `this`.
+            let entity = entity_arg(entity_ecsref)?;
+            let mut b = this.try_borrow_mut()?;
+            let entities = b.schema_ref_mut()?.try_cast_into_mut::<Entities>()?;
+            entities.kill(entity);
 
             Ok(CallbackReturn::Return)
         }),
@@ -60,8 +66,8 @@ pub fn entities_metatable(ctx: Context) -> Table {
         &ctx,
         Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
             let (this, schema_args): (&EcsRef, Variadic<Vec<UserData>>) = stack.consume(ctx)?;
-            let mut b = this.borrow_mut();
-            let entities = b.schema_ref_mut()?.cast_into_mut::<Entities>();
+            let mut b = this.try_borrow_mut()?;
+            let entities = b.schema_ref_mut()?.try_cast_into_mut::<Entities>()?;
             let world = ctx
                 .globals()
                 .get(ctx, "world")
@@ -69,17 +75,21 @@ pub fn entities_metatable(ctx: Context) -> Table {
             let mut bitset = entities.bitset().clone();
 
             let mut schemas = Vec::with_capacity(schema_args.len());
-            world.with(|world| {
+            with_world(world, |world| {
                 for schema_arg in &schema_args {
                     if let Ok(schema) = schema_arg.downcast_static::<&Schema>() {
                         let components = world.components.get_by_schema(schema);
-                        let components = components.borrow();
+                        let components = components.try_borrow().ok_or_else(|| {
+                            anyhow::format_err!("component store is already borrowed")
+                        })?;
                         bitset.bit_and(components.bitset());
                         schemas.push(*schema);
                     } else if let Ok(without_schema) = schema_arg.downcast_static::<WithoutSchema>()
                     {
                         let components = world.components.get_by_schema(without_schema.0);
-                        let components = components.borrow();
+                        let components = components.try_borrow().ok_or_else(|| {
+                            anyhow::format_err!("component store is already borrowed")
+                        })?;
                         bitset.bit_and(components.bitset().clone().bit_not());
                     } else {
                         return Err(anyhow::format_err!(
@@ -102,7 +112,9 @@ pub fn entities_metatable(ctx: Context) -> Table {
             let iter_fn = Callback::from_fn(&ctx, |ctx, _fuel, mut stack| {
                 let state: UserData = stack.consume(ctx)?;
                 let state = state.downcast_static::<AtomicCell<IteratorState>>()?;
-                let mut state = state.borrow_mut();
+                let mut state = state
+                    .try_borrow_mut()
+                    .ok_or_else(|| anyhow::format_err!("iterator is already in use"))?;
                 let next_ent = state.entities.next();
 
                 if let Some(entity) = next_ent {
@@ -118,7 +130,7 @@ pub fn entities_metatable(ctx: Context) -> Table {
                     .into_value(ctx);
                     stack.push_back(ecsref);
 
-                    world.with(|world| {
+                    with_world(world, |world| {
                         for schema in &state.schemas {
                             let store = world.components.get_cell_by_schema(schema);
                             let ecsref = EcsRef {

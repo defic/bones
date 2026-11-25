@@ -191,9 +191,13 @@ mod test {
                     panic!("not an enum access");
                 };
                 assert_eq!(e.variant_name(), "Damage");
-                assert!(e.set_variant("SetMode"), "known variant must switch");
+                assert!(e.set_variant("SetMode").is_ok(), "known variant must switch");
                 assert_eq!(e.variant_name(), "SetMode");
-                assert!(!e.set_variant("Nope"), "unknown variant must return false");
+                assert_eq!(
+                    e.set_variant("Nope"),
+                    Err(crate::ptr::SetVariantError::UnknownVariant("Nope".into())),
+                    "unknown variant must error"
+                );
                 assert_eq!(e.variant_name(), "SetMode", "failed switch must not disturb");
             }
             assert_eq!(v, Verb::SetMode { kind: 0 }, "payload default-initialized");
@@ -234,14 +238,100 @@ mod test {
                 let crate::ptr::SchemaRefMutAccess::Enum(mut e) = r.into_access_mut() else {
                     panic!("not an enum access");
                 };
-                e.set_variant("Damage");
-                e.set_variant("Tag");
+                e.set_variant("Damage").unwrap();
+                e.set_variant("Tag").unwrap();
             }
             assert_eq!(
                 v,
                 Verb::Tag { items: SVec::default() },
                 "re-entered heap variant starts default-empty"
             );
+        }
+
+        /// A field type with no `Default` — a variant carrying it can't be built reflectively.
+        #[derive(HasSchema, Clone, Debug, PartialEq)]
+        #[schema(no_default)]
+        #[schema_module(crate)]
+        #[repr(C)]
+        pub struct NoDefault {
+            pub v: u32,
+        }
+
+        #[derive(HasSchema, Clone, Debug, PartialEq)]
+        #[schema_module(crate)]
+        #[repr(C, u8)]
+        pub enum Mixed {
+            Easy { items: SVec<u64> },
+            Hard { nd: NoDefault, n: u32 },
+        }
+        impl Default for Mixed {
+            fn default() -> Self {
+                Mixed::Easy { items: SVec::default() }
+            }
+        }
+
+        /// M3: switching to a variant with a non-`Default` payload field must be refused BEFORE
+        /// the old payload is dropped — error, value (incl. its heap payload) fully intact, no
+        /// half-written enum. Also out-of-range indices error instead of panicking.
+        #[test]
+        fn enum_set_variant_refuses_non_default_variant_without_touching_value() {
+            let mut v = Mixed::Easy { items: [4u64, 5].into_iter().collect() };
+            {
+                let r = crate::ptr::SchemaRefMut::new(&mut v);
+                let crate::ptr::SchemaRefMutAccess::Enum(mut e) = r.into_access_mut() else {
+                    panic!("not an enum access");
+                };
+                let err = e.set_variant("Hard").unwrap_err();
+                assert!(
+                    matches!(err, crate::ptr::SetVariantError::NotConstructible { field: Some(0), .. }),
+                    "{err:?}"
+                );
+                assert_eq!(e.variant_name(), "Easy");
+                assert!(matches!(
+                    e.set_variant_idx(7),
+                    Err(crate::ptr::SetVariantError::OutOfRange { idx: 7, len: 2 })
+                ));
+                assert_eq!(e.variant_name(), "Easy");
+            }
+            assert_eq!(v, Mixed::Easy { items: [4u64, 5].into_iter().collect() });
+        }
+
+        #[derive(HasSchema, Clone, Debug, Default, PartialEq)]
+        #[schema_module(crate)]
+        #[repr(C)]
+        pub struct Holder {
+            pub list: SVec<u32>,
+            pub x: u8,
+        }
+
+        /// Fork-added vec paths: out-of-range indices, names on a vec, and out-of-range struct
+        /// field indices are misses (`None` / `Err`), never panics — on both the shared and the
+        /// mutable path.
+        #[test]
+        fn field_paths_miss_instead_of_panicking() {
+            let mut h = Holder { list: [10u32, 20].into_iter().collect(), x: 3 };
+            {
+                let r = crate::ptr::SchemaRef::new(&h);
+                assert_eq!(*r.field_path(crate::ptr::FieldPath("list.1")).unwrap().cast::<u32>(), 20);
+                assert!(r.field_path(crate::ptr::FieldPath("list.2")).is_none());
+                assert!(r.field_path(crate::ptr::FieldPath("list.foo")).is_none());
+                assert!(r.field_path(crate::ptr::FieldPath("9")).is_none(), "struct idx OOB");
+            }
+            for path in ["list.2", "list.99.x", "list.foo", "9", "x.0"] {
+                let r = crate::ptr::SchemaRefMut::new(&mut h);
+                assert!(
+                    r.into_field_path(crate::ptr::FieldPath(path)).is_none(),
+                    "path {path} must miss"
+                );
+                let r = crate::ptr::SchemaRefMut::new(&mut h);
+                assert!(r.into_field(9usize).is_err(), "struct idx OOB must miss");
+            }
+            {
+                let r = crate::ptr::SchemaRefMut::new(&mut h);
+                let mut e = r.into_field_path(crate::ptr::FieldPath("list.0")).unwrap();
+                *e.cast_mut::<u32>() = 11;
+            }
+            assert_eq!(h.list[0], 11);
         }
     }
 }

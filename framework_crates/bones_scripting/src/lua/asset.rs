@@ -152,11 +152,11 @@ fn session_metatable(ctx: Context) -> Table {
             let (this, closure): (UserData, Closure) = stack.consume(ctx)?;
             let this = this.downcast_static::<LuaPluginSystemsCell>()?;
 
-            let mut systems = this.borrow_mut();
-            systems
-                .as_loaded_mut()
-                .startup
-                .push((false, ctx.registry().stash(&ctx, closure)));
+            plugin_systems_mut(this, |systems| {
+                systems
+                    .startup
+                    .push((false, ctx.registry().stash(&ctx, closure)));
+            })?;
 
             Ok(CallbackReturn::Return)
         }),
@@ -167,11 +167,11 @@ fn session_metatable(ctx: Context) -> Table {
             let (this, closure): (UserData, Closure) = stack.consume(ctx)?;
             let this = this.downcast_static::<LuaPluginSystemsCell>()?;
 
-            let mut systems = this.borrow_mut();
-            systems
-                .as_loaded_mut()
-                .resolve_systems
-                .push(ctx.registry().stash(&ctx, closure));
+            plugin_systems_mut(this, |systems| {
+                systems
+                    .resolve_systems
+                    .push(ctx.registry().stash(&ctx, closure));
+            })?;
 
             Ok(CallbackReturn::Return)
         }),
@@ -183,11 +183,11 @@ fn session_metatable(ctx: Context) -> Table {
             let this = this.downcast_static::<LuaPluginSystemsCell>()?;
             let stage = stage.downcast_static::<CoreStage>()?;
 
-            let mut systems = this.borrow_mut();
-            systems
-                .as_loaded_mut()
-                .core_stages
-                .push((*stage, ctx.registry().stash(&ctx, closure)));
+            plugin_systems_mut(this, |systems| {
+                systems
+                    .core_stages
+                    .push((*stage, ctx.registry().stash(&ctx, closure)));
+            })?;
 
             Ok(CallbackReturn::Return)
         }),
@@ -221,6 +221,28 @@ fn session_metatable(ctx: Context) -> Table {
         .unwrap();
 
     metatable
+}
+
+/// Run `f` on a plugin's loaded systems for a `session:add_*` call. Errors (instead of
+/// panicking) when the cell is borrowed — a system closure calling `session:add_*` while its
+/// runner iterates the plugin's systems — or the plugin isn't loaded.
+fn plugin_systems_mut(
+    cell: &LuaPluginSystemsCell,
+    f: impl FnOnce(&mut LuaPluginSystems),
+) -> Result<(), anyhow::Error> {
+    let mut systems = cell.try_borrow_mut().ok_or_else(|| {
+        anyhow::format_err!(
+            "session:add_* can only be called while the script loads (not from inside a running \
+            system)"
+        )
+    })?;
+    match &mut *systems {
+        LuaPluginSystemsState::Loaded { systems, .. } => {
+            f(systems);
+            Ok(())
+        }
+        _ => Err(anyhow::format_err!("session: plugin is not loaded")),
+    }
 }
 
 /// An atomic cell containing the [`LuaPluginSystemsState`].

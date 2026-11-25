@@ -14,7 +14,10 @@ keywords.workspace      = true
 anyhow          = "1.0"
 ustr            = { workspace = true }
 async-channel   = "1.9"
-bones_ecs       = { version = "0.4.0", path = "../bones_ecs" }
+# No default features: the default carries `keysize16`, and the `keysize*` features are mutually
+# exclusive under feature unification — a game picking `keysize12` would silently get 16 (or
+# nothing). With no keysize enabled bones_ecs falls back to 16 itself.
+bones_ecs       = { version = "0.4.0", path = "../bones_ecs", default-features = false, features = ["derive"] }
 futures-lite    = { workspace = true }
 gc-arena        = "0.5"
 gc-arena-derive = "0.5"

@@ -41,7 +41,7 @@ pub fn schema_of_fn(ctx: Context) -> Callback {
         let schema_metatable = singletons.get(ctx, schema::metatable);
 
         let ecsref: &EcsRef = stack.consume(ctx)?;
-        let schema = ecsref.borrow().schema_ref()?.schema();
+        let schema = ecsref.try_borrow()?.schema_ref()?.schema();
 
         let schema = UserData::new_static(&ctx, schema);
         schema.set_metatable(&ctx, Some(schema_metatable));
@@ -73,8 +73,15 @@ pub fn metatable(ctx: Context) -> Table {
             let this: UserData = stack.consume(ctx)?;
             let this = this.downcast_static::<&Schema>()?;
 
+            let Some(value) = SchemaBox::try_default(this) else {
+                return Err(anyhow::format_err!(
+                    "schema `{}` has no Default: can't create() it",
+                    this.full_name
+                )
+                .into());
+            };
             let ecsref = EcsRef {
-                data: EcsRefData::Free(Rc::new(AtomicCell::new(SchemaBox::default(this)))),
+                data: EcsRefData::Free(Rc::new(AtomicCell::new(value))),
                 path: default(),
             }
             .into_value(ctx);

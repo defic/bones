@@ -51,6 +51,25 @@ impl EcsRef {
         }
     }
 
+    /// Borrow the value pointed to by the [`EcsRef`], or an error if it is currently mutably
+    /// borrowed — the form every Lua binding uses, so aliasing (`a.pos = a.vel` on one store,
+    /// a script touching a resource its runner holds) is a Lua error, never a panic.
+    pub fn try_borrow(&self) -> Result<EcsRefBorrow<'_>, EcsRefBorrowError> {
+        Ok(EcsRefBorrow {
+            borrow: self.data.try_borrow()?,
+            path: self.path,
+        })
+    }
+
+    /// Mutably borrow the value pointed to by the [`EcsRef`], or an error if it is currently
+    /// borrowed (see [`try_borrow`][Self::try_borrow]).
+    pub fn try_borrow_mut(&self) -> Result<EcsRefBorrowMut<'_>, EcsRefBorrowError> {
+        Ok(EcsRefBorrowMut {
+            borrow: self.data.try_borrow_mut()?,
+            path: self.path,
+        })
+    }
+
     /// Convert into a lua value.
     pub fn into_value(self, ctx: Context) -> Value {
         let metatable = ctx.singletons().get(ctx, self.metatable_fn());
@@ -128,6 +147,8 @@ pub enum EcsRefBorrowError {
     },
     AssetNotLoaded,
     FieldNotFound(Ustr),
+    /// The underlying resource/component store/value is already borrowed in a conflicting way.
+    AlreadyBorrowed,
 }
 impl std::error::Error for EcsRefBorrowError {}
 impl std::fmt::Display for EcsRefBorrowError {
@@ -148,6 +169,11 @@ impl std::fmt::Display for EcsRefBorrowError {
             EcsRefBorrowError::MissingResource => {
                 write!(f, "Resource not in world.")
             }
+            EcsRefBorrowError::AlreadyBorrowed => write!(
+                f,
+                "Value is already borrowed (a script may not access a resource or component \
+                store that is being read or written at the same time)."
+            ),
         }
     }
 }
@@ -232,6 +258,59 @@ impl EcsRefBorrowMutKind<'_> {
 }
 
 impl EcsRefData {
+    /// Immutably borrow the data, or [`EcsRefBorrowError::AlreadyBorrowed`] on a conflict.
+    pub fn try_borrow(&self) -> Result<EcsRefBorrowKind<'_>, EcsRefBorrowError> {
+        Ok(match self {
+            EcsRefData::Resource(resource) => EcsRefBorrowKind::Resource(
+                resource
+                    .try_borrow()
+                    .ok_or(EcsRefBorrowError::AlreadyBorrowed)?,
+            ),
+            EcsRefData::Component(componentref) => EcsRefBorrowKind::Component(ComponentBorrow {
+                borrow: componentref
+                    .store
+                    .try_borrow()
+                    .ok_or(EcsRefBorrowError::AlreadyBorrowed)?,
+                entity: componentref.entity,
+            }),
+            #[cfg(not(target_os = "emscripten"))]
+            EcsRefData::Asset(assetref) => {
+                EcsRefBorrowKind::Asset(assetref.server.try_get_untyped(assetref.handle))
+            }
+            EcsRefData::Free(rc) => {
+                EcsRefBorrowKind::Free(rc.try_borrow().ok_or(EcsRefBorrowError::AlreadyBorrowed)?)
+            }
+        })
+    }
+
+    /// Mutably borrow the data, or [`EcsRefBorrowError::AlreadyBorrowed`] on a conflict.
+    pub fn try_borrow_mut(&self) -> Result<EcsRefBorrowMutKind<'_>, EcsRefBorrowError> {
+        Ok(match self {
+            EcsRefData::Resource(resource) => EcsRefBorrowMutKind::Resource(
+                resource
+                    .try_borrow_mut()
+                    .ok_or(EcsRefBorrowError::AlreadyBorrowed)?,
+            ),
+            EcsRefData::Component(componentref) => {
+                EcsRefBorrowMutKind::Component(ComponentBorrowMut {
+                    borrow: componentref
+                        .store
+                        .try_borrow_mut()
+                        .ok_or(EcsRefBorrowError::AlreadyBorrowed)?,
+                    entity: componentref.entity,
+                })
+            }
+            #[cfg(not(target_os = "emscripten"))]
+            EcsRefData::Asset(assetref) => {
+                EcsRefBorrowMutKind::Asset(assetref.server.try_get_untyped_mut(assetref.handle))
+            }
+            EcsRefData::Free(rc) => EcsRefBorrowMutKind::Free(
+                rc.try_borrow_mut()
+                    .ok_or(EcsRefBorrowError::AlreadyBorrowed)?,
+            ),
+        })
+    }
+
     /// Immutably borrow the data.
     pub fn borrow(&self) -> EcsRefBorrowKind<'_> {
         match self {
@@ -310,12 +389,18 @@ fn vec_push_callback(ctx: Context) -> Callback {
     Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
         let this: &EcsRef = stack.consume(ctx)?;
         let idx = {
-            let mut b = this.borrow_mut();
+            let mut b = this.try_borrow_mut()?;
             let r = b.schema_ref_mut()?;
             match r.into_access_mut() {
                 SchemaRefMutAccess::Vec(mut v) => {
                     let vec: &mut SchemaVec = &mut *v;
-                    let elem = SchemaBox::default(vec.schema());
+                    let Some(elem) = SchemaBox::try_default(vec.schema()) else {
+                        return Err(anyhow::format_err!(
+                            "push(): element type `{}` has no Default",
+                            vec.schema().full_name
+                        )
+                        .into());
+                    };
                     vec.push_box(elem);
                     vec.len() - 1
                 }
@@ -337,7 +422,7 @@ fn enum_variant_callback(ctx: Context) -> Callback {
         let (this, name): (&EcsRef, Option<piccolo::String>) = stack.consume(ctx)?;
         match name {
             None => {
-                let b = this.borrow();
+                let b = this.try_borrow()?;
                 let r = b.schema_ref()?;
                 match r.access() {
                     SchemaRefAccess::Enum(e) => {
@@ -352,13 +437,15 @@ fn enum_variant_callback(ctx: Context) -> Callback {
                     .map_err(|_| anyhow::format_err!("variant name must be utf-8"))?
                     .to_string();
                 {
-                    let mut b = this.borrow_mut();
+                    let mut b = this.try_borrow_mut()?;
                     let r = b.schema_ref_mut()?;
                     match r.into_access_mut() {
                         SchemaRefMutAccess::Enum(mut e) => {
-                            if !e.set_variant(&name) {
+                            // Validated before anything is dropped: a refused switch leaves the
+                            // enum exactly as it was.
+                            if let Err(err) = e.set_variant(&name) {
                                 return Err(anyhow::format_err!(
-                                    "variant(\"{name}\"): no such variant on {}",
+                                    "variant(\"{name}\") on {}: {err}",
                                     e.schema().full_name
                                 )
                                 .into());
@@ -389,7 +476,7 @@ pub fn metatable(ctx: Context) -> Table {
             Callback::from_fn(&ctx, move |ctx, _fuel, mut stack| {
                 let this: &EcsRef = stack.consume(ctx)?;
 
-                let b = this.borrow();
+                let b = this.try_borrow()?;
                 if let Ok(value) = b.schema_ref() {
                     let access = value.access();
                     stack.push_front(Value::String(piccolo::String::from_slice(
@@ -415,7 +502,7 @@ pub fn metatable(ctx: Context) -> Table {
                 if let Value::String(keystr) = &key {
                     let kb = keystr.as_bytes();
                     if kb == b"len" || kb == b"push" {
-                        let b = this.borrow();
+                        let b = this.try_borrow()?;
                         if let Ok(r) = b.schema_ref() {
                             if let SchemaRefAccess::Vec(v) = r.access() {
                                 if kb == b"len" {
@@ -435,7 +522,7 @@ pub fn metatable(ctx: Context) -> Table {
                     // this, so don't name one that). Read: current variant name. Write:
                     // `ref:variant("Name")` switches variant and returns the ref for chaining.
                     if kb == b"variant" {
-                        let b = this.borrow();
+                        let b = this.try_borrow()?;
                         if let Ok(r) = b.schema_ref() {
                             if matches!(r.access(), SchemaRefAccess::Enum(_)) {
                                 drop(b);
@@ -449,10 +536,10 @@ pub fn metatable(ctx: Context) -> Table {
 
                 let mut newref = this.clone();
                 newref.path = ustr(&format!("{}.{key}", this.path));
-                let b = newref.borrow();
+                let b = newref.try_borrow()?;
 
                 match b.schema_ref()?.access() {
-                    SchemaRefAccess::Primitive(p) if !matches!(p, PrimitiveRef::Opaque { .. }) => {
+                    SchemaRefAccess::Primitive(p) => {
                         match p {
                             PrimitiveRef::Bool(b) => stack.push_front(Value::Boolean(*b)),
                             PrimitiveRef::U8(n) => stack.push_front(Value::Integer(*n as i64)),
@@ -469,7 +556,10 @@ pub fn metatable(ctx: Context) -> Table {
                             PrimitiveRef::F64(n) => stack.push_front(Value::Number(*n)),
                             PrimitiveRef::String(s) => stack
                                 .push_front(Value::String(piccolo::String::from_slice(&ctx, s))),
-                            PrimitiveRef::Opaque { .. } => unreachable!(),
+                            // Opaque values stay refs (e.g. `Ustr`, assigned via `__newindex`).
+                            PrimitiveRef::Opaque { .. } => {
+                                stack.push_front(newref.clone().into_value(ctx))
+                            }
                         }
                     }
                     _ => {
@@ -491,7 +581,28 @@ pub fn metatable(ctx: Context) -> Table {
 
                 let mut this = this.clone();
                 this.path = ustr(&format!("{}.{key}", this.path));
-                let mut b = this.borrow_mut();
+
+                // A reflected (userdata) right-hand side is snapshotted into a box BEFORE the
+                // target is borrowed mutably: `a.pos = a.vel` reads and writes the SAME component
+                // store / resource cell, and holding both borrows at once would conflict.
+                let rhs_box: Option<SchemaBox> = match newvalue {
+                    Value::UserData(data) => match data.downcast_static::<EcsRef>() {
+                        Ok(rhs) => {
+                            let rb = rhs.try_borrow()?;
+                            let rhs_ref = rb.schema_ref()?;
+                            Some(rhs_ref.try_clone_into_box().ok_or_else(|| {
+                                anyhow::format_err!(
+                                    "cannot assign a `{}`: the type is not cloneable",
+                                    rhs_ref.schema().full_name
+                                )
+                            })?)
+                        }
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+
+                let mut b = this.try_borrow_mut()?;
                 let mut this_ref = b.schema_ref_mut()?;
 
                 match this_ref.access_mut() {
@@ -499,9 +610,16 @@ pub fn metatable(ctx: Context) -> Table {
                     | SchemaRefMutAccess::Vec(_)
                     | SchemaRefMutAccess::Enum(_)
                     | SchemaRefMutAccess::Map(_) => {
-                        let newvalue = newvalue.as_static_user_data::<EcsRef>()?;
-                        let newvalue_b = newvalue.borrow();
-                        let newvalue_ref = newvalue_b.schema_ref()?;
+                        let Some(rhs) = &rhs_box else {
+                            return Err(anyhow::format_err!(
+                                "cannot assign a plain Lua value to `{}` (a `{}`): expected a \
+                                reflected value",
+                                this.path,
+                                this_ref.schema().full_name
+                            )
+                            .into());
+                        };
+                        let newvalue_ref = rhs.as_ref();
 
                         // If the current and new ref are asset handles (no asset machinery
                         // on emscripten — plain write there)
@@ -527,7 +645,8 @@ pub fn metatable(ctx: Context) -> Table {
                             }
                         } else {
                             // If we are not dealing with asset handles
-                            // Attempt to write the new value
+                            // Attempt to write the new value (schemas must match; the rhs was
+                            // cloned above, so the shared schema has a clone_fn).
                             this_ref.write(newvalue_ref)?;
                         }
                         #[cfg(target_os = "emscripten")]
@@ -536,28 +655,28 @@ pub fn metatable(ctx: Context) -> Table {
                     SchemaRefMutAccess::Primitive(p) => match (p, newvalue) {
                         (PrimitiveRefMut::Bool(b), Value::Boolean(newb)) => *b = newb,
                         (PrimitiveRefMut::U8(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "u8")?
                         }
                         (PrimitiveRefMut::U16(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "u16")?
                         }
                         (PrimitiveRefMut::U32(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "u32")?
                         }
                         (PrimitiveRefMut::U64(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "u64")?
                         }
                         (PrimitiveRefMut::U128(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "u128")?
                         }
                         (PrimitiveRefMut::I8(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "i8")?
                         }
                         (PrimitiveRefMut::I16(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "i16")?
                         }
                         (PrimitiveRefMut::I32(n), Value::Integer(newi)) => {
-                            *n = newi.try_into().unwrap()
+                            *n = int_in_range(newi, "i32")?
                         }
                         (PrimitiveRefMut::I64(n), Value::Integer(newi)) => *n = newi,
                         (PrimitiveRefMut::I128(n), Value::Integer(newi)) => *n = newi.into(),
@@ -576,23 +695,37 @@ pub fn metatable(ctx: Context) -> Table {
                             }
                         }
                         (PrimitiveRefMut::Opaque { mut schema_ref, .. }, value) => {
+                            let type_name = schema_ref.schema().full_name;
                             // Special handling for `Ustr`
                             if let Ok(ustr) = schema_ref.reborrow().try_cast_mut::<Ustr>() {
                                 if let Value::String(s) = value {
                                     *ustr = s.to_str()?.into()
-                                } else if let Value::UserData(data) = value {
-                                    let ecsref = data.downcast_static::<EcsRef>()?;
-                                    let b = ecsref.borrow();
-                                    let value_ref = b.schema_ref()?;
-
+                                } else if let Some(rhs) = &rhs_box {
+                                    let value_ref = rhs.as_ref();
                                     if let Ok(value) = value_ref.try_cast::<Ustr>() {
                                         *ustr = *value;
                                     } else if let Ok(value) = value_ref.try_cast::<String>() {
                                         *ustr = value.as_str().into();
+                                    } else {
+                                        return Err(anyhow::format_err!(
+                                            "cannot assign a `{}` to a Ustr",
+                                            value_ref.schema().full_name
+                                        )
+                                        .into());
                                     }
+                                } else {
+                                    return Err(anyhow::format_err!(
+                                        "cannot assign this Lua value to a Ustr"
+                                    )
+                                    .into());
                                 }
                             } else {
-                                todo!("Opaque type assignment")
+                                return Err(anyhow::format_err!(
+                                    "cannot assign to `{}`: opaque type `{type_name}` is not \
+                                    writable from Lua",
+                                    this.path
+                                )
+                                .into());
                             }
                         }
                         _ => return Err(anyhow::format_err!("Invalid type").into()),
@@ -605,4 +738,10 @@ pub fn metatable(ctx: Context) -> Table {
         .unwrap();
 
     metatable
+}
+
+/// Checked Lua-integer → Rust-integer narrowing for `__newindex`: an out-of-range value (a `u32`
+/// health going to -1, a `u8` set to 300) is a Lua error, never a panic or a silent wrap.
+fn int_in_range<T: TryFrom<i64>>(v: i64, ty: &str) -> Result<T, anyhow::Error> {
+    T::try_from(v).map_err(|_| anyhow::format_err!("integer {v} out of range for {ty}"))
 }

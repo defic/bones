@@ -166,6 +166,18 @@ impl<'pointer> SchemaRef<'pointer> {
         Some(current_field)
     }
 
+    /// Clone this schema ref into a new box, or `None` when the schema has no `clone_fn`
+    /// (the non-panicking form of [`clone_into_box`][Self::clone_into_box] — use it on any path a
+    /// script can reach).
+    pub fn try_clone_into_box(&self) -> Option<SchemaBox> {
+        let clone_fn = self.schema.clone_fn.as_ref()?;
+        unsafe {
+            let b = SchemaBox::uninitialized(self.schema);
+            (clone_fn.get())(self.ptr.as_ptr(), b.ptr.as_ptr());
+            Some(b)
+        }
+    }
+
     /// Clone this schema ref into a new box.
     pub fn clone_into_box(&self) -> SchemaBox {
         let Some(clone_fn) = &self.schema.clone_fn else {
@@ -441,17 +453,9 @@ impl<'a> StructRefAccess<'a> {
                 .position(|x| x.name.as_ref().map(|x| x.as_ref()) == Some(name))?,
             FieldIdx::Idx(idx) => idx,
         };
-        let field_schema = self
-            .0
-            .schema
-            .kind
-            .as_struct()
-            .unwrap()
-            .fields
-            .get(field_idx)
-            .unwrap()
-            .schema;
-        let (_, field_offset) = self.0.schema.field_offsets().get(field_idx).unwrap();
+        // An out-of-range numeric index (e.g. a script's `some_struct.9`) is a miss, not a panic.
+        let field_schema = self.info().fields.get(field_idx)?.schema;
+        let (_, field_offset) = self.0.schema.field_offsets().get(field_idx)?;
 
         Some(unsafe {
             SchemaRef {
@@ -926,10 +930,15 @@ pub struct SchemaVecMutAccess<'a> {
 
 impl<'a> SchemaVecMutAccess<'a> {
     /// Consume the access and return a mutable ref to the element at `idx`, carrying the full
-    /// borrow lifetime (unlike going through `Deref`, which reborrows).
-    pub fn into_element_ref_mut(self, idx: usize) -> Option<SchemaRefMut<'a>> {
+    /// borrow lifetime (unlike going through `Deref`, which reborrows). An out-of-range `idx`
+    /// hands the access back unchanged.
+    pub fn into_element_ref_mut(self, idx: usize) -> Result<SchemaRefMut<'a>, Self> {
+        if idx >= self.vec.len() {
+            return Err(self);
+        }
         let vec: &'a mut SchemaVec = self.vec;
-        vec.get_ref_mut(idx)
+        // In range (checked above), so `get_ref_mut` is `Some`.
+        vec.get_ref_mut(idx).ok_or_else(|| unreachable!("vec index checked in range"))
     }
 
     /// Convert back to a [`SchemaRefMut`]
@@ -1044,13 +1053,13 @@ impl<'pointer> SchemaRefMutAccess<'pointer> {
             SchemaRefMutAccess::Vec(v) => match field_idx {
                 // A numeric index on a vec resolves to that element (mirrors the shared-ref
                 // `field`; lets reflection paths and Lua address `some_vec.0.field`). An
-                // out-of-range index cannot return the consumed access — fail loudly instead of
-                // silently pointing elsewhere.
-                FieldIdx::Idx(idx) => match v.into_element_ref_mut(idx) {
-                    Some(elem) => Ok(elem.into_access_mut()),
-                    None => panic!("vec index {idx} out of bounds in schema field path"),
-                },
-                FieldIdx::Name(_) => panic!("cannot access a vec element by name"),
+                // out-of-range index or a name is a miss: the access comes back as `Err`, so a
+                // script's `list.99.x = 1` / `list.foo` is a Lua error, never a panic.
+                FieldIdx::Idx(idx) => v
+                    .into_element_ref_mut(idx)
+                    .map(|elem| elem.into_access_mut())
+                    .map_err(SchemaRefMutAccess::Vec),
+                FieldIdx::Name(_) => Err(SchemaRefMutAccess::Vec(v)),
             },
             // An enum ref resolves fields through its CURRENT variant's payload (mirrors the
             // shared-ref `field`). A miss returns the enum access unchanged.
@@ -1136,21 +1145,19 @@ impl<'a> StructRefMutAccess<'a> {
             }
             FieldIdx::Idx(idx) => idx,
         };
-        let field_schema = self
-            .0
-            .schema
-            .kind
-            .as_struct()
-            .unwrap()
-            .fields
-            .get(field_idx)
-            .unwrap()
-            .schema;
-        let (_, field_offset) = self.0.schema.field_offsets().get(field_idx).unwrap();
+        // An out-of-range numeric index (e.g. a script's `some_struct.9 = …`) is a miss, not a
+        // panic: hand the access back.
+        let Some(field) = self.info().fields.get(field_idx) else {
+            return Err(self);
+        };
+        let field_schema = field.schema;
+        let Some(&(_, field_offset)) = self.0.schema.field_offsets().get(field_idx) else {
+            return Err(self);
+        };
 
         Ok(unsafe {
             SchemaRefMut {
-                ptr: NonNull::new_unchecked(self.0.as_ptr().add(*field_offset)),
+                ptr: NonNull::new_unchecked(self.0.as_ptr().add(field_offset)),
                 schema: field_schema,
                 _phantom: PhantomData,
             }
@@ -1274,28 +1281,47 @@ impl<'a> EnumRefMutAccess<'a> {
     ///
     /// No-op when `idx` is already selected.
     ///
-    /// # Panics
-    /// Panics if `idx` is out of range, or if a target-variant field's schema has no
-    /// `default_fn` (i.e. the field type doesn't implement `Default` — such variants can't be
-    /// constructed reflectively).
-    pub fn set_variant_idx(&mut self, idx: u32) {
+    /// Never panics and never leaves a half-written enum: everything that can fail (index out of
+    /// range, a target-variant field whose type has no `default_fn`, i.e. doesn't implement
+    /// `Default`) is checked BEFORE the old payload is touched, and reported as an error with
+    /// the value unchanged.
+    pub fn set_variant_idx(&mut self, idx: u32) -> Result<(), SetVariantError> {
         let info = self.info();
-        assert!(
-            (idx as usize) < info.variants.len(),
-            "set_variant_idx: variant {idx} out of range ({} variants)",
-            info.variants.len()
-        );
+        let Some(new) = info.variants.get(idx as usize) else {
+            return Err(SetVariantError::OutOfRange {
+                idx,
+                len: info.variants.len(),
+            });
+        };
         if idx == self.variant_idx() {
-            return;
+            return Ok(());
+        }
+        let Some(new_struct) = new.schema.kind.as_struct() else {
+            return Err(SetVariantError::NotConstructible {
+                variant: new.name.to_string(),
+                field: None,
+            });
+        };
+        // Validate first: every new-payload field must be default-constructible.
+        if let Some(i) = new_struct
+            .fields
+            .iter()
+            .position(|f| f.schema.default_fn.is_none())
+        {
+            return Err(SetVariantError::NotConstructible {
+                variant: new.name.to_string(),
+                field: Some(i),
+            });
         }
         let value_offset = self.0.schema.field_offsets()[0].1;
         // Drop the old payload, one field at a time (each field's own drop_fn drops it fully).
         let old = &info.variants[self.variant_idx() as usize];
-        for (i, (_, off)) in old.schema.field_offsets().iter().enumerate() {
-            let field = &old.schema.kind.as_struct().unwrap().fields[i];
-            if let Some(drop_fn) = &field.schema.drop_fn {
-                unsafe {
-                    (drop_fn.get())(self.0.ptr.as_ptr().add(value_offset + off).cast());
+        if let Some(old_struct) = old.schema.kind.as_struct() {
+            for ((_, off), field) in old.schema.field_offsets().iter().zip(&old_struct.fields) {
+                if let Some(drop_fn) = &field.schema.drop_fn {
+                    unsafe {
+                        (drop_fn.get())(self.0.ptr.as_ptr().add(value_offset + off).cast());
+                    }
                 }
             }
         }
@@ -1307,32 +1333,24 @@ impl<'a> EnumRefMutAccess<'a> {
                 EnumTagType::U32 => self.0.as_ptr().cast::<u32>().write(idx),
             }
         }
-        // Default-initialize the new payload, one field at a time.
-        let new = &info.variants[idx as usize];
-        for (i, (_, off)) in new.schema.field_offsets().iter().enumerate() {
-            let field = &new.schema.kind.as_struct().unwrap().fields[i];
-            let default_fn = field.schema.default_fn.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "set_variant_idx: field {i} of variant `{}` has no default_fn",
-                    new.name
-                )
-            });
-            unsafe {
-                (default_fn.get())(self.0.ptr.as_ptr().add(value_offset + off).cast());
+        // Default-initialize the new payload, one field at a time (all validated above).
+        for ((_, off), field) in new.schema.field_offsets().iter().zip(&new_struct.fields) {
+            if let Some(default_fn) = &field.schema.default_fn {
+                unsafe {
+                    (default_fn.get())(self.0.ptr.as_ptr().add(value_offset + off).cast());
+                }
             }
         }
+        Ok(())
     }
 
-    /// Switch the selected variant by name. Returns `false` (without touching the value) when no
-    /// variant has this name. Panics like [`set_variant_idx`][Self::set_variant_idx].
-    pub fn set_variant(&mut self, name: &str) -> bool {
+    /// Switch the selected variant by name. Errors (without touching the value) when no variant
+    /// has this name, or for the reasons [`set_variant_idx`][Self::set_variant_idx] does.
+    pub fn set_variant(&mut self, name: &str) -> Result<(), SetVariantError> {
         let info = self.info();
         match info.variants.iter().position(|v| v.name.as_ref() == name) {
-            Some(i) => {
-                self.set_variant_idx(i as u32);
-                true
-            }
-            None => false,
+            Some(i) => self.set_variant_idx(i as u32),
+            None => Err(SetVariantError::UnknownVariant(name.to_string())),
         }
     }
 }
@@ -1673,6 +1691,18 @@ impl SchemaBox {
         Self { ptr, schema }
     }
 
+    /// Create a default-initialized [`SchemaBox`], or `None` when the schema has no
+    /// `default_fn` — the non-panicking form of [`default`][Self::default] for script-reachable
+    /// paths.
+    pub fn try_default(schema: &'static Schema) -> Option<Self> {
+        let default_fn = schema.default_fn.as_ref()?;
+        unsafe {
+            let b = SchemaBox::uninitialized(schema);
+            (default_fn.get())(b.ptr.as_ptr());
+            Some(b)
+        }
+    }
+
     /// Create a new [`SchemaBox`] for a type with a [`Schema`] that has a
     /// [`SchemaData::default_fn`].
     ///
@@ -1997,6 +2027,47 @@ impl IntoIterator for FieldPath<Ustr> {
         self.0.as_str().split('.').filter(flt as _).map(mp as _)
     }
 }
+
+/// Why [`EnumRefMutAccess::set_variant`] / [`set_variant_idx`][EnumRefMutAccess::set_variant_idx]
+/// refused to switch. The enum value is left untouched in every case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetVariantError {
+    /// No variant has this name.
+    UnknownVariant(String),
+    /// The variant index is past the enum's variant count.
+    OutOfRange {
+        /// Requested index.
+        idx: u32,
+        /// Number of variants.
+        len: usize,
+    },
+    /// The target variant can't be built reflectively: one of its payload fields (index given)
+    /// has a type without a `default_fn` (doesn't implement `Default`).
+    NotConstructible {
+        /// Variant name.
+        variant: String,
+        /// The offending payload field's index, if known.
+        field: Option<usize>,
+    },
+}
+impl std::fmt::Display for SetVariantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownVariant(name) => write!(f, "no variant named `{name}`"),
+            Self::OutOfRange { idx, len } => {
+                write!(f, "variant index {idx} out of range ({len} variants)")
+            }
+            Self::NotConstructible { variant, field } => match field {
+                Some(i) => write!(
+                    f,
+                    "variant `{variant}` can't be default-constructed: field {i} has no Default"
+                ),
+                None => write!(f, "variant `{variant}` can't be default-constructed"),
+            },
+        }
+    }
+}
+impl std::error::Error for SetVariantError {}
 
 /// Error type when attempting to cast between types with mis-matched schemas.
 #[derive(Debug)]

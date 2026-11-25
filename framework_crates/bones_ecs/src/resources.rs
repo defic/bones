@@ -85,6 +85,18 @@ impl UntypedResource {
         self.cell.borrow_mut()
     }
 
+    /// Borrow the resource, or `None` if it is currently mutably borrowed (non-panicking form of
+    /// [`borrow`][Self::borrow], for script-reachable paths).
+    pub fn try_borrow(&self) -> Option<Ref<'_, Option<SchemaBox>>> {
+        self.cell.try_borrow()
+    }
+
+    /// Mutably borrow the resource, or `None` if it is currently borrowed (non-panicking form of
+    /// [`borrow_mut`][Self::borrow_mut], for script-reachable paths).
+    pub fn try_borrow_mut(&self) -> Option<RefMut<'_, Option<SchemaBox>>> {
+        self.cell.try_borrow_mut()
+    }
+
     /// Get the schema of the resource.
     pub fn schema(&self) -> &'static Schema {
         self.schema
