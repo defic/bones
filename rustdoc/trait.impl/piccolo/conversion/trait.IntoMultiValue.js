@@ -1,9 +1,9 @@
 (function() {
-    var implementors = Object.fromEntries([["bones_framework",[]]]);
+    var implementors = Object.fromEntries([["bones_framework",[]],["piccolo",[]]]);
     if (window.register_implementors) {
         window.register_implementors(implementors);
     } else {
         window.pending_implementors = implementors;
     }
 })()
-//{"start":57,"fragment_lengths":[22]}
+//{"start":57,"fragment_lengths":[22,15]}

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Constant"],"fn":["float_to_integer"],"struct":["IdenticalConstant"]};

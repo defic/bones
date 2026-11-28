@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CONCAT_LEN"],"struct":["BadConcatType","InternedStringSet","String","StringInner"]};

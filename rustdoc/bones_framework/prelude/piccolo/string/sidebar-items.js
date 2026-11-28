@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["BadConcatType","InternedStringSet","String","StringInner"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_CONCAT_LEN"],"struct":["BadConcatType","InternedStringSet","String","StringInner"]};

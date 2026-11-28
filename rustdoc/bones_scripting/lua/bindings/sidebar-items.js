@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["env","no_newindex","register_lua_typedata"],"mod":["assets","components","ecsref","entities","resources","schema","world"]};
+window.SIDEBAR_ITEMS = {"fn":["env","env_entries","no_newindex","read_only","register_lua_typedata"],"mod":["assets","components","ecsref","entities","resources","schema","world"]};
