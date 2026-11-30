@@ -47,8 +47,16 @@ use gc_arena::{barrier::Write, Collect, Gc, Mutation, Root, Rootable};
 #[collect(no_drop)]
 pub struct Any<'gc, M: 'gc = ()>(Gc<'gc, AnyInner<M>>);
 
+// `repr(C, align(16))`: `Any::new` allocates a `Value<M, V>` and `Gc::cast`s it to `AnyInner<M>`.
+// gc-arena places a box's value at `round_up(header, align_of::<T>())`, and the header is two
+// pointers — 16 B on 64-bit, but 8 B on wasm32. Without the over-alignment, a `V` aligned to 16
+// (e.g. anything holding a `TypeId`/`u128`) put the `Value` at offset 16 while `AnyInner` was read
+// at offset 8 on wasm32: `type_id` came from the wrong bytes and every `downcast` failed ("expected
+// EcsRef, found other user data" — all Lua userdata access was broken on wasm32; 64-bit was
+// unaffected because both offsets were 16). `Any::with_metadata` asserts the invariant.
 #[derive(Collect)]
 #[collect(no_drop)]
+#[repr(C, align(16))]
 pub struct AnyInner<M> {
     metadata: M,
     type_id: TypeId,
@@ -111,6 +119,13 @@ impl<'gc, M> Any<'gc, M> {
         M: Collect,
         R: for<'a> Rootable<'a>,
     {
+        // The cast below is only sound if `Value` and `AnyInner` start at the same offset in
+        // their `GcBox`es, i.e. have the same alignment (see `AnyInner`).
+        assert_eq!(
+            core::mem::align_of::<Value<M, Root<'gc, R>>>(),
+            core::mem::align_of::<AnyInner<M>>(),
+            "piccolo::Any: userdata aligned beyond 16 bytes is not supported"
+        );
         let val = Gc::new(
             mc,
             Value::<M, Root<'gc, R>> {
